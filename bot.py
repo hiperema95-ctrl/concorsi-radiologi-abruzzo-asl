@@ -1,11 +1,13 @@
 """
 Bot Telegram - Concorsi Pubblici Medici Radiologi (Abruzzo, Marche, Emilia Romagna)
 ============================================================
-Fix critico: Rimossa parola generica "dirigente medico". Ricerca ESCLUSIVA per specialità radiologiche.
+Fix: Rimossi URL non validi/bloccati da Azure, eliminato spam alert offline,
+aggiunto retry automatico sulle richieste HTTP.
 """
 
 import os
 import json
+import time
 import logging
 import hashlib
 import asyncio
@@ -30,7 +32,6 @@ CHAT_ID        = os.environ.get("CHAT_ID", "")
 BOT_START_DATE = date(2026, 3, 25)
 SEEN_FILE      = "seen_concorsi.json"
 HEALTH_FILE    = "health_state.json"
-SEEN_NEWS_FILE = "seen_news.json"
 ARCHIVIO_MD    = "archivio_concorsi.md"
 
 URL_ARCHIVIO_GITHUB = "https://github.com/hiperema95-ctrl/concorsi-radiologi-abruzzo-asl/blob/main/archivio_concorsi.md"
@@ -43,19 +44,18 @@ HEADERS = {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/122.0.0.0 Safari/537.36"
-    )
+    ),
+    "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7"
 }
 
-# SOLO RADICI RADIOLOGICHE. Qualsiasi bando deve contenere il nome del reparto/specialità.
 KEYWORDS = [
-    "radiolog", 
-    "radiodiagnostic", 
+    "radiolog",
+    "radiodiagnostic",
     "diagnostica per immagini",
-    "neuroradiolog", 
+    "neuroradiolog",
     "interventistica"
 ]
 
-# Filtro per segare fuori i TSRM
 EXCLUDE_KEYWORDS = [
     "tsrm", "tecnico", "tecnici", "comparto", "infermiere", "ostetrica"
 ]
@@ -69,24 +69,15 @@ REGION_KEYWORDS = [
 ]
 
 SOURCES = [
-    # --- ASL 1 Avezzano ---
-    {"name": "ASL 1 Avezzano (Concorsi)", "url": "https://trasparenza.asl1abruzzo.it/pagina640_concorsi-attivi.html", "type": "local_html", "ssl": False, "region_filter": False},
-    {"name": "ASL 1 Avezzano (Mobilità/Avvisi)", "url": "https://trasparenza.asl1abruzzo.it/pagina641_avvisi-pubblici.html", "type": "local_html", "ssl": False, "region_filter": False},
-    
-    # --- ASL 2 Chieti ---
+    # --- ASL LOCALI FUNZIONANTI DA GITHUB ACTIONS ---
     {"name": "ASL 2 Chieti", "url": "https://lnx.asl2abruzzo.it/b/", "type": "local_html", "ssl": False, "region_filter": False},
-    
-    # --- ASL 3 Pescara ---
-    {"name": "ASL 3 Pescara (Concorsi)", "url": "https://www.asl.pe.it/BandiConcorsi.jsp", "type": "local_html", "ssl": False, "region_filter": False},
-    {"name": "ASL 3 Pescara (Mobilità)", "url": "https://www.asl.pe.it/BandiMobilita.jsp", "type": "local_html", "ssl": False, "region_filter": False},
-    
-    # --- ASL 4 Teramo ---
+    {"name": "ASL 3 Pescara", "url": "https://www.asl.pe.it/BandiConcorsi.jsp", "type": "local_html", "ssl": False, "region_filter": False},
     {"name": "ASL 4 Teramo", "url": "https://www.aslteramo.it/concorsi", "type": "local_html", "ssl": False, "region_filter": False},
-    
+
     # --- NAZIONALI ---
     {"name": "SIRM (Radiologia Medica)", "url": "https://sirm.org/concorsi-2/", "type": "national_html", "ssl": True, "region_filter": True},
     {"name": "Gazzetta Ufficiale (Concorsi)", "url": "https://www.gazzettaufficiale.it/rss/S4", "type": "rss", "ssl": True, "region_filter": True},
-    {"name": "Concorsi.it (inPA/BUR)", "url": "https://www.concorsi.it/risultati?ric=radiologia", "type": "national_html", "ssl": True, "region_filter": True}
+    {"name": "Concorsi.it", "url": "https://www.concorsi.it/risultati?ric=radiologia", "type": "national_html", "ssl": True, "region_filter": True}
 ]
 
 MONTHS_IT = {
@@ -106,32 +97,40 @@ def extract_date(text: str) -> date | None:
     t = text.lower()
     for pattern, fmt in DATE_PATTERNS:
         m = re.search(pattern, t)
-        if not m: continue
+        if not m:
+            continue
         try:
-            if fmt == "iso": return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            if fmt == "iso":
+                return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
             elif fmt == "it":
                 month = MONTHS_IT.get(m.group(2), 0)
-                if month: return date(int(m.group(3)), month, int(m.group(1)))
-            else: return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
-        except ValueError: continue
+                if month:
+                    return date(int(m.group(3)), month, int(m.group(1)))
+            else:
+                return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        except ValueError:
+            continue
     return None
 
 def is_recent(text: str) -> bool:
     found = extract_date(text)
-    if found is None: return True
-    if found >= BOT_START_DATE: return True
-    return False
+    if found is None:
+        return True
+    return found >= BOT_START_DATE
 
 def get_region(text: str) -> str:
     t = text.lower()
-    if any(k in t for k in ["abruzzo", "l'aquila", "aquila", "avezzano", "sulmona", "lanciano", "vasto", "chieti", "pescara", "teramo"]): return "ABRUZZO"
-    if any(k in t for k in ["emilia", "romagna", "bologna", "modena", "reggio emilia", "parma", "piacenza", "ferrara", "ravenna", "forlì", "cesena", "rimini", "imola"]): return "EMILIA ROMAGNA"
-    if any(k in t for k in ["marche", "ancona", "pesaro", "urbino", "macerata", "fermo", "ascoli"]): return "MARCHE"
+    if any(k in t for k in ["abruzzo", "l'aquila", "aquila", "avezzano", "sulmona", "lanciano", "vasto", "chieti", "pescara", "teramo"]):
+        return "ABRUZZO"
+    if any(k in t for k in ["emilia", "romagna", "bologna", "modena", "reggio emilia", "parma", "piacenza", "ferrara", "ravenna", "forlì", "cesena", "rimini", "imola"]):
+        return "EMILIA ROMAGNA"
+    if any(k in t for k in ["marche", "ancona", "pesaro", "urbino", "macerata", "fermo", "ascoli"]):
+        return "MARCHE"
     return "REGIONE DA VERIFICARE"
 
 def load_seen():
     if os.path.exists(SEEN_FILE):
-        with open(SEEN_FILE) as f:
+        with open(SEEN_FILE, encoding="utf-8") as f:
             data = json.load(f)
             if isinstance(data, list):
                 return {item: {"title": "Bando in archivio storico", "url": "", "source": "Archivio", "date": "N/D", "region": "N/D"} for item in data if isinstance(item, str)}
@@ -140,53 +139,67 @@ def load_seen():
 
 def load_json(file_path, default):
     if os.path.exists(file_path):
-        with open(file_path) as f: return json.load(f)
+        with open(file_path, encoding="utf-8") as f:
+            return json.load(f)
     return default
 
 def save_json(file_path, data):
-    with open(file_path, "w", encoding="utf-8") as f: json.dump(data, f, indent=2, ensure_ascii=False)
+    with open(file_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
 
-def make_id(title: str, url: str) -> str: return hashlib.md5(f"{title.strip().lower()}|{url.strip()}".encode()).hexdigest()
-def today_str() -> str: return date.today().isoformat()
+def make_id(title: str, url: str) -> str:
+    return hashlib.md5(f"{title.strip().lower()}|{url.strip()}".encode()).hexdigest()
 
-def fetch(url: str, params: dict = None, ssl_verify: bool = True) -> BeautifulSoup | None:
-    try:
-        resp = requests.get(url, headers=HEADERS, params=params, timeout=25, verify=ssl_verify)
-        resp.raise_for_status()
-        if "rss" in url.lower():
-            return BeautifulSoup(resp.content, "xml")
-        return BeautifulSoup(resp.text, "lxml")
-    except Exception as e:
-        log.warning(f"Fetch fallito [{url}]: {e}")
-        return None
+def today_str() -> str:
+    return date.today().isoformat()
 
-def is_relevant(text: str) -> bool: 
+def fetch(url: str, params: dict = None, ssl_verify: bool = True, retries: int = 2) -> BeautifulSoup | None:
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.get(url, headers=HEADERS, params=params, timeout=30, verify=ssl_verify)
+            resp.raise_for_status()
+            if "rss" in url.lower():
+                return BeautifulSoup(resp.content, "xml")
+            return BeautifulSoup(resp.text, "lxml")
+        except Exception as e:
+            log.warning(f"Fetch fallito (tentativo {attempt}/{retries}) [{url}]: {e}")
+            if attempt < retries:
+                time.sleep(3)
+    return None
+
+def is_relevant(text: str) -> bool:
     t = text.lower()
     has_kw = any(kw in t for kw in KEYWORDS)
     has_ex = any(ex in t for ex in EXCLUDE_KEYWORDS)
     return has_kw and not has_ex
 
-def is_target_region(text: str) -> bool: return any(rk in text.lower() for rk in REGION_KEYWORDS)
+def is_target_region(text: str) -> bool:
+    return any(rk in text.lower() for rk in REGION_KEYWORDS)
 
 def scrape_source(source: dict) -> list[dict] | None:
     soup = fetch(source["url"], ssl_verify=source.get("ssl", True))
-    if not soup: return None
-    
+    if not soup:
+        return None
+
     region_filter = source.get("region_filter", False)
     results = []
-    
+
     if source.get("type") == "rss":
         for item in soup.find_all("item"):
             title = item.title.text.strip() if item.title else ""
             desc = item.description.text.strip() if item.description else ""
             link = item.link.text.strip() if item.link else ""
-            
+
             context = f"{title} {desc}"
-            if not is_relevant(context): continue
-            if region_filter and not is_target_region(context): continue
-            
+            if not is_relevant(context):
+                continue
+            if region_filter and not is_target_region(context):
+                continue
+
             results.append({
-                "title": title, "url": link, "source": source["name"],
+                "title": title,
+                "url": link,
+                "source": source["name"],
                 "date": datetime.now().strftime("%d/%m/%Y"),
                 "region": get_region(context) if region_filter else "ABRUZZO"
             })
@@ -194,21 +207,26 @@ def scrape_source(source: dict) -> list[dict] | None:
         for a in soup.find_all("a", href=True):
             title = a.get_text(separator=" ", strip=True)
             href  = a["href"]
-            if not title or len(title) < 10 or not is_relevant(title): continue
-            
+            if not title or len(title) < 10 or not is_relevant(title):
+                continue
+
             parent = a.parent
             context = f"{title} {parent.get_text(separator=' ', strip=True) if parent else ''}"
-            
-            if region_filter and not is_target_region(context): continue
-            if not is_recent(context): continue
-            
+
+            if region_filter and not is_target_region(context):
+                continue
+            if not is_recent(context):
+                continue
+
             full_url = href if href.startswith("http") else urljoin(source["url"], href)
             results.append({
-                "title": title, "url": full_url, "source": source["name"],
+                "title": title,
+                "url": full_url,
+                "source": source["name"],
                 "date": datetime.now().strftime("%d/%m/%Y"),
                 "region": get_region(context) if region_filter else "ABRUZZO"
             })
-            
+
     return results
 
 def crea_archivio_md(seen_dict):
@@ -216,20 +234,20 @@ def crea_archivio_md(seen_dict):
     md += f"_Ultimo aggiornamento: {datetime.now().strftime('%d/%m/%Y %H:%M')}_\n\n"
     md += "In questa pagina trovi tutti i bandi rilevati dal bot.\n"
     md += "Clicca sul titolo in blu per aprire la pagina ufficiale del concorso.\n\n---\n\n"
-    
+
     for cid, bando in reversed(list(seen_dict.items())):
         titolo = bando.get("title", "Titolo Sconosciuto")
         url = bando.get("url", "#")
         fonte = bando.get("source", "N/D")
         data = bando.get("date", "N/D")
         regione = bando.get("region", "N/D")
-        
+
         md += f"### [{titolo}]({url})\n"
         md += f"- **📍 Regione:** {regione}\n"
         md += f"- **🏛 Ente:** {fonte}\n"
         md += f"- **🗓 Rilevato il:** {data}\n\n"
         md += "---\n\n"
-        
+
     with open(ARCHIVIO_MD, "w", encoding="utf-8") as f:
         f.write(md)
 
@@ -244,41 +262,45 @@ def fmt_bando(c: dict) -> str:
         f"🗄 [Consulta l'Archivio Completo]({URL_ARCHIVIO_GITHUB})"
     )
 
-def fmt_daily(new_today: int, total_active: int) -> str:
+def fmt_daily(new_today: int, total_active: int, offline_sources: list[str]) -> str:
     oggi = datetime.now().strftime("%d/%m/%Y")
     bandi_txt = f"📋 Nuovi concorsi oggi: *{new_today}*\n" if new_today > 0 else "📋 Nessun nuovo concorso oggi\n"
-    if total_active > 0: bandi_txt += f"📂 Bandi attivi in memoria: *{total_active}*\n"
+    if total_active > 0:
+        bandi_txt += f"📂 Bandi attivi in memoria: *{total_active}*\n"
+    offline_txt = ""
+    if offline_sources:
+        offline_txt = f"\n⚠️ _Sorgenti non raggiungibili: {', '.join(offline_sources)}_\n"
     return (
         f"☀️ *{oggi} — Report giornaliero*\n\n"
-        f"{bandi_txt}\n"
+        f"{bandi_txt}{offline_txt}\n"
         f"🗄 [Consulta l'Archivio Completo]({URL_ARCHIVIO_GITHUB})"
     )
 
 async def send_msg(bot: Bot, text: str):
     for cid in [cid.strip() for cid in CHAT_ID.split(",") if cid.strip()]:
-        try: await bot.send_message(chat_id=cid, text=text, parse_mode=ParseMode.MARKDOWN, disable_web_page_preview=True)
-        except Exception as e: log.error(f"Errore Telegram: {e}")
+        try:
+            await bot.send_message(chat_id=cid, text=text, parse_mode=ParseMode.MARKDOWN, disable_web_page_preview=True)
+        except Exception as e:
+            log.error(f"Errore Telegram: {e}")
 
 async def main():
-    if not TELEGRAM_TOKEN or not CHAT_ID: 
+    if not TELEGRAM_TOKEN or not CHAT_ID:
         log.error("Token o Chat ID mancanti!")
         return
-    
+
     seen = load_seen()
-    state = load_json(HEALTH_FILE, {"last_health_check": "", "source_alert_dates": {}, "total_runs": 0, "active_bandi_count": 0})
-    
+    state = load_json(HEALTH_FILE, {"last_health_check": "", "total_runs": 0, "active_bandi_count": 0})
+
     bot = Bot(token=TELEGRAM_TOKEN)
     today = today_str()
     state["total_runs"] += 1
     new_today = 0
-    
+    offline_sources = []
+
     for source in SOURCES:
         concorsi = scrape_source(source)
         if concorsi is None:
-            if state.get("source_alert_dates", {}).get(source["name"]) != today:
-                await send_msg(bot, f"⚠️ *Sorgente offline — {today}*\n❌ {source['name']}")
-                if "source_alert_dates" not in state: state["source_alert_dates"] = {}
-                state["source_alert_dates"][source["name"]] = today
+            offline_sources.append(source["name"])
         else:
             for c in concorsi:
                 cid = make_id(c["title"], c["url"])
@@ -292,9 +314,9 @@ async def main():
     crea_archivio_md(seen)
 
     if state.get("last_health_check") != today:
-        await send_msg(bot, fmt_daily(new_today, len(seen)))
+        await send_msg(bot, fmt_daily(new_today, len(seen), offline_sources))
         state["last_health_check"] = today
-        
+
     save_json(SEEN_FILE, seen)
     save_json(HEALTH_FILE, state)
 
