@@ -1,0 +1,63 @@
+name: 🧪 Test Concorsi Smart
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test-concorsismart:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 🐍 Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 📦 Installa requests e bs4
+        run: pip install requests beautifulsoup4 lxml
+
+      - name: 🔍 Testa le 4 ASL su Concorsi Smart
+        run: |
+          python - << 'EOF'
+          import requests
+          from bs4 import BeautifulSoup
+
+          HEADERS = {
+              "User-Agent": (
+                  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                  "AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/122.0.0.0 Safari/537.36"
+              ),
+              "Accept-Language": "it-IT,it;q=0.9"
+          }
+
+          URLS = [
+              ("ASL 1 Avezzano", "https://asl1abruzzo.concorsismart.it/ui/public-area/intro-table"),
+              ("ASL 2 Chieti",   "https://asl2abruzzo.concorsismart.it/ui/public-area/intro-table"),
+              ("ASL 3 Pescara",  "https://aslpescara.concorsismart.it/ui/public-area/intro-table"),
+              ("ASL 4 Teramo",   "https://aslteramo.concorsismart.it/ui/public-area/intro-table"),
+          ]
+
+          MARKERS = ["app-root", 'id="root"', "recaptcha", "cloudflare", "ng-version"]
+          KEYWORDS = ["concorso", "avviso", "dirigente", "aperto", "chiuso", "scadenza"]
+
+          for name, url in URLS:
+              print("=" * 60)
+              print(f"TEST: {name} -> {url}")
+              try:
+                  r = requests.get(url, headers=HEADERS, timeout=25)
+                  html = r.text
+                  soup = BeautifulSoup(html, "lxml")
+                  text = soup.get_text(" ", strip=True)
+                  found_kw = [k for k in KEYWORDS if k in text.lower()]
+                  found_mk = [m for m in MARKERS if m in html.lower()]
+                  scripts = [s.get("src") for s in soup.find_all("script", src=True)][:5]
+
+                  print(f"HTTP: {r.status_code} | Final URL: {r.url}")
+                  print(f"Bytes HTML: {len(html)} | Link <a>: {len(soup.find_all('a'))}")
+                  print(f"Parole bando nel testo: {found_kw}")
+                  print(f"Marker SPA/WAF: {found_mk}")
+                  print(f"Script principali: {scripts}")
+                  print(f"Anteprima testo: {text[:300]!r}")
+              except Exception as e:
+                  print(f"ERRORE: {e}")
+          EOF
